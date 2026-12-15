@@ -1,0 +1,16 @@
+# Render Blueprint: deploys AgriTwin as one free web service. MongoDB lives on Atlas (see docs/DEPLOY.md).
+services:
+  - type: web
+    name: agritwin
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGODB_URI
+        sync: false          # paste your Atlas connection string in the Render dashboard
+      - key: MONGODB_DB
+        value: agritwin

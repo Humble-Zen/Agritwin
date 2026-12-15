@@ -1,0 +1,26 @@
+{
+  "name": "agri-twin",
+  "version": "2.0.0",
+  "private": true,
+  "description": "AgriTwin - a digital twin for farms (Node + MongoDB + Mapbox 3D + Three.js)",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node tests/analytics.test.mjs && node tests/server.test.mjs",
+    "provision": "node scripts/provision-devices.mjs",
+    "seed:demo": "node scripts/seed-demo.mjs"
+  },
+  "dependencies": {
+    "@turf/area": "^6.5.0",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.2",
+    "mongodb": "^7.10.0"
+  },
+  "devDependencies": {
+    "@turf/turf": "^6.5.0"
+  }
+}
