@@ -151,6 +151,16 @@ export class MapTwinView {
     this.ready = true;
     this.update('data');
     this.flyToField(false);
+    // When the terrain (DEM) tiles arrive, Mapbox keeps the camera where it is and recomputes the
+    // centre on the raised ground; with a 62° tilt that pushed the field to the bottom edge (or off
+    // a short phone map). Frame it again once the map has settled, unless the user already moved it.
+    let userMoved = false;
+    const moved = (e) => { if (e.originalEvent) userMoved = true; };
+    map.on('movestart', moved);
+    map.once('idle', () => {
+      map.off('movestart', moved);
+      if (!userMoved && !this.placing) this.flyToField(false);
+    });
     this.applyLayerVisibility();
   }
 
@@ -274,19 +284,56 @@ export class MapTwinView {
     if (this.ready) this.map.setTerrain({ source: 'mapbox-dem', exaggeration: v });
   }
 
+  /**
+   * Centre and zoom that fit `coords` ([lng, lat] pairs) inside the map, seen from straight above,
+   * leaving padX / padY pixels free on each side. Computed here rather than with map.fitBounds(),
+   * which with 3D terrain zoomed out ~2.5 levels too far (a 270 m field filled a sliver of a phone screen).
+   */
+  fitCamera(coords, { padX = 40, padY = 60, bearing = this.map.getBearing(), maxZoom = 19 } = {}) {
+    const lngs = coords.map((c) => c[0]);
+    const lats = coords.map((c) => c[1]);
+    const lng0 = (Math.min(...lngs) + Math.max(...lngs)) / 2;
+    const lat0 = (Math.min(...lats) + Math.max(...lats)) / 2;
+    const cosLat = Math.cos((lat0 * Math.PI) / 180);
+    const b = (bearing * Math.PI) / 180;
+    // half-extents in metres along the screen's right and up axes (the map is rotated by `bearing`)
+    let right = 1;
+    let up = 1;
+    for (const [lng, lat] of coords) {
+      const e = (lng - lng0) * 111320 * cosLat;
+      const n = (lat - lat0) * 110540;
+      right = Math.max(right, Math.abs(e * Math.cos(b) - n * Math.sin(b)));
+      up = Math.max(up, Math.abs(e * Math.sin(b) + n * Math.cos(b)));
+    }
+    const el = this.map.getContainer();
+    const w = Math.max(60, el.clientWidth - 2 * padX);
+    const h = Math.max(60, el.clientHeight - 2 * padY);
+    const metresPerPx = Math.max((2 * right) / w, (2 * up) / h);
+    const zoom = Math.log2((78271.517 * cosLat) / metresPerPx); // 512 px tiles: 78271.517 m/px at zoom 0
+    return { center: [lng0, lat0], zoom: Math.min(maxZoom, zoom) };
+  }
+
+  /** Padding that scales down on small (phone) maps instead of eating most of the view. */
+  pad(maxX, maxY) {
+    const el = this.map.getContainer();
+    return { padX: Math.round(Math.min(maxX, el.clientWidth * 0.08)), padY: Math.round(Math.min(maxY, el.clientHeight * 0.14)) };
+  }
+
   flyToField(animate = true) {
-    const [minLng, minLat, maxLng, maxLat] = turf.bbox(this.twin.boundary);
-    this.map.fitBounds(
-      [[minLng, minLat], [maxLng, maxLat]],
-      { padding: { top: 60, bottom: 60, left: 60, right: 60 }, pitch: this.pitch(62), bearing: -20, duration: animate ? 1800 : 0, maxZoom: 19 }
-    );
+    const bearing = this.placing ? this.map.getBearing() : -20;
+    const cam = this.fitCamera(turf.coordAll(this.twin.boundary), { ...this.pad(60, 60), bearing });
+    // a tilted camera foreshortens the far half but enlarges the near half: back off a little
+    const view = { center: cam.center, zoom: this.placing ? cam.zoom : cam.zoom - 0.3, pitch: this.pitch(62), bearing };
+    if (animate) this.map.flyTo({ ...view, duration: 1800 });
+    else this.map.jumpTo(view);
   }
 
   focusZone(zoneId) {
     const z = this.twin.zones.find((x) => x.id === zoneId);
     if (!z) return;
     const [x0, y0, x1, y1] = z.bbox;
-    this.map.fitBounds([[x0, y0], [x1, y1]], { padding: 80, pitch: this.pitch(65), duration: 1200, maxZoom: 19.5 });
+    const cam = this.fitCamera([[x0, y0], [x1, y1], [x0, y1], [x1, y0]], { ...this.pad(80, 80), maxZoom: 19.5 });
+    this.map.easeTo({ center: cam.center, zoom: this.placing ? cam.zoom : cam.zoom - 0.3, pitch: this.pitch(65), duration: 1200 });
   }
 
   focusSensor(id) {
@@ -315,12 +362,22 @@ export class MapTwinView {
     if (on) {
       this._resumeRotate = this.rotating;
       this.setRotate(false);
-      this._pitchBefore = map.getPitch();
-      map.easeTo({ pitch: 0, duration: 600 });
+      // Frame the whole field from straight above. Only flattening the pitch is not enough: in a
+      // tilted view the screen centre lies beyond the field, so after flattening the field could
+      // be entirely off-screen on a short phone map and every tap was "outside the field".
+      this._camBefore = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+      const el = map.getContainer();
+      const cam = this.fitCamera(turf.coordAll(this.twin.boundary), {
+        // room for the placement bar on top and the legend at the bottom
+        padX: Math.round(Math.min(40, el.clientWidth * 0.08)),
+        padY: Math.round(Math.min(90, el.clientHeight * 0.24)),
+        bearing: map.getBearing(),
+      });
+      map.easeTo({ center: cam.center, zoom: cam.zoom, pitch: 0, bearing: map.getBearing(), duration: 700 });
     } else {
       this.clearPreview();
-      if (this._pitchBefore != null) map.easeTo({ pitch: this._pitchBefore, duration: 600 });
-      this._pitchBefore = null;
+      if (this._camBefore) map.easeTo({ ...this._camBefore, duration: 700 });
+      this._camBefore = null;
       if (this._resumeRotate) this.setRotate(true);
       this._resumeRotate = false;
     }
