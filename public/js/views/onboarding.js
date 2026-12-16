@@ -61,8 +61,33 @@ export function render() {
     'top-right'
   );
 
-  const draw = new MapboxDraw({ displayControlsDefault: false, defaultMode: 'simple_select' });
+  // "static": the boundary is shown but cannot be selected or dragged. Used on every step except
+  // "Draw your field"; otherwise a finger touching inside the field grabbed and moved the polygon.
+  const StaticMode = {
+    onSetup() {
+      this.setActionableState();
+      return {};
+    },
+    toDisplayFeatures(state, geojson, display) {
+      display(geojson);
+    },
+  };
+  const draw = new MapboxDraw({
+    displayControlsDefault: false,
+    defaultMode: 'simple_select',
+    modes: Object.assign({ static: StaticMode }, MapboxDraw.modes),
+  });
   map.addControl(draw);
+  let drawReady = false;
+  map.on('load', () => {
+    drawReady = true;
+    syncDrawMode();
+  });
+  function syncDrawMode() {
+    if (!drawReady) return;
+    const want = S.step === 1 ? 'simple_select' : 'static';
+    if (draw.getMode() !== want && !(want === 'simple_select' && draw.getMode() === 'draw_polygon')) draw.changeMode(want);
+  }
 
   const markers = [];
   let mapReady = false;
@@ -95,8 +120,34 @@ export function render() {
   map.on('draw.update', (e) => setBoundary(e.features[0]));
   map.on('draw.delete', () => setBoundary(null));
 
+  // MapboxDraw calls preventDefault() on every touchend on the map, so on phones the browser never
+  // turns a tap into a "click" and map.on('click') never fires. Recognise taps from the touch events.
+  let touchStart = null;
+  let lastTouchTap = 0;
+  map.on('touchstart', (e) => {
+    const t = e.originalEvent;
+    const onMarker = t.target && t.target.closest && t.target.closest('.mapboxgl-marker'); // dragging a pin
+    touchStart = t.touches.length === 1 && !onMarker ? { x: e.point.x, y: e.point.y, time: Date.now() } : null;
+  });
+  map.on('touchmove', (e) => {
+    if (touchStart && Math.hypot(e.point.x - touchStart.x, e.point.y - touchStart.y) > 10) touchStart = null; // a pan
+  });
+  map.on('touchend', (e) => {
+    const s = touchStart;
+    touchStart = null;
+    if (!s || e.originalEvent.touches.length) return;
+    if (Date.now() - s.time > 600 || Math.hypot(e.point.x - s.x, e.point.y - s.y) > 10) return;
+    lastTouchTap = Date.now();
+    placeSensorAt(e.lngLat);
+  });
   map.on('click', (e) => {
+    if (Date.now() - lastTouchTap < 800) return; // already handled as a tap
+    placeSensorAt(e.lngLat);
+  });
+
+  function placeSensorAt(lngLat) {
     if (S.step !== 3 || !S.placing || !S.boundary) return;
+    const e = { lngLat };
     if (!turf.booleanPointInPolygon(turf.point([e.lngLat.lng, e.lngLat.lat]), S.boundary)) {
       toast(`${tapWord} inside your field boundary.`, 'error');
       return;
@@ -105,7 +156,7 @@ export function render() {
     S.devices.push({ name: `Sensor ${S.devices.length + 1}`, lng: e.lngLat.lng, lat: e.lngLat.lat, type: 'physical', serial: '', claimCode: '' });
     paintMarkers();
     paintSide();
-  });
+  }
 
   function setBoundary(feature) {
     if (!feature) {
@@ -338,7 +389,7 @@ export function render() {
     if (d) d.addEventListener('click', () => {
       if (S.boundary) { draw.deleteAll(); setBoundary(null); }
       draw.changeMode('draw_polygon');
-      hint('Click the corners of your field. Double-click to finish.');
+      hint(tapWord === 'Tap' ? 'Tap the corners of your field. Tap the last corner again to finish.' : 'Click the corners of your field. Double-click to finish.');
     });
     const c = $('[data-clear]', side);
     if (c) c.addEventListener('click', () => { draw.deleteAll(); setBoundary(null); });
@@ -389,6 +440,7 @@ export function render() {
     S.step = Math.max(0, Math.min(STEPS.length - 1, n));
     S.placing = false;
     map.getCanvas().style.cursor = '';
+    syncDrawMode();
     if (S.step === 2 && (!S.zones.length || S.zones.length === 0)) computeZones();
     if (S.step >= 2 && S.boundary && !S.zones.length) computeZones();
     paintZones();
