@@ -55,10 +55,12 @@ export class ThreeTwinView {
 
   // ------------------------------------------------------------- setup
   initRenderer() {
+    // Phones have 3x screens and small GPUs: render at <=1.5x and use cheaper shadows there.
+    this.touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
     const r = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
-    r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    r.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.touch ? 1.5 : 2));
     r.shadowMap.enabled = true;
-    r.shadowMap.type = THREE.PCFSoftShadowMap;
+    r.shadowMap.type = this.touch ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
     r.toneMapping = THREE.ACESFilmicToneMapping;
     r.toneMappingExposure = 1.05;
     r.domElement.className = 'three-canvas';
@@ -95,7 +97,8 @@ export class ThreeTwinView {
 
     this.sun = new THREE.DirectionalLight('#fff1d6', 1.4);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
+    const sm = this.touch ? 1024 : 2048;
+    this.sun.shadow.mapSize.set(sm, sm);
     const half = s * 0.85;
     Object.assign(this.sun.shadow.camera, { left: -half, right: half, top: half, bottom: -half, near: 1, far: s * 6 });
     this.sun.shadow.bias = -0.0004;
