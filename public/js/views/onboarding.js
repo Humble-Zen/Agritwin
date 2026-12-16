@@ -66,6 +66,7 @@ export function render() {
 
   const markers = [];
   let mapReady = false;
+  const tapWord = matchMedia('(pointer: coarse)').matches ? 'Tap' : 'Click';
   map.on('load', () => {
     mapReady = true;
     map.addSource('zones', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
@@ -97,7 +98,7 @@ export function render() {
   map.on('click', (e) => {
     if (S.step !== 3 || !S.placing || !S.boundary) return;
     if (!turf.booleanPointInPolygon(turf.point([e.lngLat.lng, e.lngLat.lat]), S.boundary)) {
-      toast('Click inside your field boundary.', 'error');
+      toast(`${tapWord} inside your field boundary.`, 'error');
       return;
     }
     if (S.devices.length >= 30) return toast('Maximum 30 sensors per farm.', 'error');
@@ -149,7 +150,20 @@ export function render() {
       el.dataset.status = 'online';
       el.style.setProperty('--pin', d.type === 'virtual' ? '#e0a526' : '#2fb36d');
       el.innerHTML = `<div class="pin-head"><span class="pin-val">${i + 1}</span></div><div class="pin-stem"></div><div class="pin-ring"></div>`;
-      markers.push(new mapboxgl.Marker({ element: el, anchor: 'bottom' }).setLngLat([d.lng, d.lat]).addTo(map));
+      el.title = 'Drag to move';
+      // offset: the ring's centre (not the element's bottom edge) marks the exact spot
+      const m = new mapboxgl.Marker({ element: el, anchor: 'bottom', offset: [0, 4], draggable: true }).setLngLat([d.lng, d.lat]).addTo(map);
+      m.on('dragend', () => {
+        const p = m.getLngLat();
+        if (S.boundary && turf.booleanPointInPolygon(turf.point([p.lng, p.lat]), S.boundary)) {
+          d.lng = p.lng;
+          d.lat = p.lat;
+        } else {
+          toast('Keep the sensor inside the field boundary.', 'error');
+          m.setLngLat([d.lng, d.lat]);
+        }
+      });
+      markers.push(m);
     });
   }
 
@@ -203,7 +217,7 @@ export function render() {
 
   function syncHint() {
     if (S.step === 1 && !S.boundary) hint('Search for your farm, then click “Draw boundary” and trace the field.');
-    else if (S.step === 3 && S.placing) hint('Click inside the field to place a sensor');
+    else if (S.step === 3 && S.placing) hint(`${tapWord} inside the field to place a sensor · drag a pin to move it`);
     else hint('');
   }
 
@@ -264,7 +278,7 @@ export function render() {
       </div>
       <div class="card stack">
         <b>My sensor modules</b>
-        <button class="btn ${S.placing ? '' : 'ghost'}" data-place>${S.placing ? ic('check', 17) + ' Done placing' : ic('pin', 17) + ' Click map to place a sensor'}</button>
+        <button class="btn ${S.placing ? '' : 'ghost'}" data-place>${S.placing ? ic('check', 17) + ' Done placing' : ic('pin', 17) + ` ${tapWord} map to place a sensor`}</button>
         <small>Place each module where it is installed, then enter the serial number and claim code printed on its label.</small>
       </div>
       <div>${S.devices.length ? S.devices.map((d, i) => `
@@ -339,6 +353,8 @@ export function render() {
     if (place) place.addEventListener('click', () => {
       S.placing = !S.placing;
       map.getCanvas().style.cursor = S.placing ? 'crosshair' : '';
+      // on phones the map sits below this panel
+      if (S.placing) $('#wizMap').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       paintSide();
     });
 
