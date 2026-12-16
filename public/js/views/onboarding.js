@@ -289,7 +289,7 @@ export function render() {
 
   const stepBoundary = () => `
     <div class="stack">
-      <div><h2>Draw your field</h2><p class="muted">Search for your location on the map, then trace the boundary. Double-click to finish. Drag the corners to fine-tune.</p></div>
+      <div><h2>Draw your field</h2><p class="muted">Search for your location on the map, then trace the boundary. ${tapWord === 'Tap' ? 'Tap the last corner again to finish.' : 'Double-click to finish.'} Drag the corners to fine-tune.</p></div>
       <div class="row wrap">
         <button class="btn" data-draw>${ic('pencil', 17)} ${S.boundary ? 'Redraw boundary' : 'Draw boundary'}</button>
         ${S.boundary ? '<button class="btn ghost" data-clear>Clear</button>' : ''}
