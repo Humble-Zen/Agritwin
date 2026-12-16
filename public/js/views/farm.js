@@ -86,6 +86,8 @@ export async function render({ farmId }) {
   let tab = 'overview';
   let sim = null;
   let placing = false;
+  let pendingPt = null; // [lng, lat] of the new sensor while it is being placed
+  const tapWord = matchMedia('(pointer: coarse)').matches ? 'Tap' : 'Click';
   let openAlerts = [];
   let events = [];
   let history = { range: 24, series: [], loadedAt: 0 };
@@ -105,18 +107,21 @@ export async function render({ farmId }) {
         <span class="meta">${esc(crop.label)} · ${fmtArea(farm.areaM2)}</span>
         <span id="livePill" class="live-pill off">Connecting…</span>
         <span class="spacer"></span>
-        <div class="seg" id="metricSeg">
-          ${Object.entries(METRICS).map(([k, m]) => `<button data-metric="${k}">${esc(m.short)}</button>`).join('')}
-        </div>
-        <div class="seg" id="engineSeg">
-          <button data-engine="mapbox" title="Satellite imagery on real terrain">Satellite</button>
-          <button data-engine="three" title="Custom 3D scene with crops and day/night">3D scene</button>
+        <div class="head-controls">
+          <div class="seg" id="metricSeg">
+            ${Object.entries(METRICS).map(([k, m]) => `<button data-metric="${k}">${esc(m.short)}</button>`).join('')}
+          </div>
+          <div class="seg" id="engineSeg">
+            <button data-engine="mapbox" title="Satellite imagery on real terrain">Satellite</button>
+            <button data-engine="three" title="Custom 3D scene with crops and day/night">3D scene</button>
+          </div>
         </div>
       </div>
       <div class="twin-body">
-        <section class="stage">
+        <section class="stage" id="stage">
           <div class="stage-canvas" id="stageCanvas"></div>
           <div class="stage-tools" id="stageTools"></div>
+          <div class="place-bar" id="placeBar" role="status" hidden></div>
           <div class="legend" id="legend"></div>
         </section>
         <aside class="panel">
@@ -137,7 +142,7 @@ export async function render({ farmId }) {
     destroyViewer();
     engine = name;
     localStorage.setItem('agritwin.engine', name);
-    placing = false;
+    setPlacing(false);
     $$('#engineSeg button').forEach((b) => b.classList.toggle('active', b.dataset.engine === name));
 
     const host = document.createElement('div');
@@ -469,8 +474,9 @@ export async function render({ farmId }) {
     <div class="row between" style="margin-bottom:0.7rem"><small>Select a zone to fly to it on the map.</small><button class="btn small ghost" data-act="export-zones">${ic('download', 15)} CSV</button></div>
     <div id="live">${LIVE.zones()}</div>`;
   const tAdvice = () => `<div id="live">${LIVE.advice()}</div>`;
+  const placeBtnLabel = () => (placing ? 'Cancel placing' : ic('plus', 16) + ' Add sensor on map');
   const tSensors = () => `
-    <div class="row" style="margin-bottom:0.8rem"><button class="btn small ${placing ? 'wheat' : ''}" data-act="place-sensor">${placing ? 'Click the map to place it' : ic('plus', 16) + ' Add sensor on map'}</button><button class="btn small ghost" data-act="add-virtual">${ic('plus', 16)} Virtual sensor</button></div>
+    <div class="row wrap" style="margin-bottom:0.8rem"><button class="btn small ${placing ? 'wheat' : ''}" data-act="place-sensor">${placeBtnLabel()}</button><button class="btn small ghost" data-act="add-virtual">${ic('plus', 16)} Virtual sensor</button></div>
     <div id="live">${LIVE.sensors()}</div>`;
 
   // ---------------------------------------------------------------- History
@@ -668,13 +674,87 @@ export async function render({ farmId }) {
 
   // ---- sensors
   async function togglePlacing() {
+    if (placing) return setPlacing(false);
     if (engine !== 'mapbox') {
+      if (!isMapboxConfigured()) return toast('Placing sensors needs the satellite view. Set MAPBOX_TOKEN in config.js.', 'error');
       await mountEngine('mapbox');
     }
-    placing = !placing;
-    if (viewer && viewer.map) viewer.map.getCanvas().style.cursor = placing ? 'crosshair' : '';
-    toast(placing ? 'Click inside your field to place the sensor.' : 'Placement cancelled.', 'info', 2500);
-    setTab('sensors');
+    if (!viewer || !viewer.setPlacing) return;
+    setPlacing(true);
+    // on narrow screens the map can be scrolled out of view when the panel is used
+    $('#stage').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function setPlacing(on) {
+    placing = on;
+    pendingPt = null;
+    if (viewer && viewer.setPlacing) viewer.setPlacing(on);
+    $('#stage').classList.toggle('placing', on);
+    renderPlaceBar();
+    const btn = $('[data-act="place-sensor"]', tabBody);
+    if (btn) {
+      btn.classList.toggle('wheat', on);
+      btn.innerHTML = placeBtnLabel();
+    }
+  }
+
+  function renderPlaceBar() {
+    const bar = $('#placeBar');
+    bar.hidden = !placing;
+    if (!placing) return (bar.innerHTML = '');
+    bar.innerHTML = `
+      <span>${ic('pin', 17)} ${pendingPt ? 'Drag the pin to fine-tune, then confirm.' : `${tapWord} inside the field to drop the sensor.`}</span>
+      <div class="acts">
+        <button class="btn small ghost" data-place="cancel">Cancel</button>
+        <button class="btn small" data-place="confirm" ${pendingPt ? '' : 'disabled'}>${ic('check', 16)} Place here</button>
+      </div>`;
+  }
+
+  $('#placeBar').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-place]');
+    if (!b) return;
+    if (b.dataset.place === 'cancel') setPlacing(false);
+    else confirmPlace();
+  });
+
+  const inField = (ll) => turf.booleanPointInPolygon(turf.point(ll), twin.boundary);
+
+  function onMapClickPlace(e) {
+    if (!placing || !viewer) return;
+    const ll = [e.lngLat.lng, e.lngLat.lat];
+    if (!inField(ll)) return toast('That spot is outside the field boundary.', 'error', 2500);
+    const first = !pendingPt;
+    pendingPt = ll;
+    viewer.setPreview(ll, (p) => {
+      const q = [p.lng, p.lat];
+      if (inField(q)) pendingPt = q;
+      else {
+        toast('Keep the sensor inside the field boundary.', 'error', 2500);
+        viewer.setPreview(pendingPt); // snap back to the last valid spot
+      }
+    });
+    if (first) renderPlaceBar();
+  }
+
+  async function confirmPlace() {
+    if (!placing || !pendingPt) return;
+    const [lng, lat] = pendingPt;
+    setPlacing(false);
+
+    let v = { name: `Sensor ${twin.devices.length + 1}`, type: 'physical', serial: '', claimCode: '' };
+    let error = '';
+    for (;;) {
+      const r = await sensorDialog(v, error);
+      setTab('sensors');
+      if (r.action !== 'ok') return;
+      v = r.data;
+      try {
+        await addSensor({ name: v.name, type: v.type, serial: v.serial, claimCode: v.claimCode, lng, lat });
+        return;
+      } catch (err) {
+        error = friendlyError(err); // wrong serial/claim code etc.: show it and let the person correct the typo
+      }
+    }
   }
 
   /** The "new sensor" dialog. Physical modules are claimed with the serial number and claim code on their label. */
@@ -702,29 +782,6 @@ export async function render({ farmId }) {
         sync();
       },
     });
-  }
-
-  async function onMapClickPlace(e) {
-    if (!placing) return;
-    const pt = turf.point([e.lngLat.lng, e.lngLat.lat]);
-    if (!turf.booleanPointInPolygon(pt, twin.boundary)) return toast('Click inside the field boundary.', 'error');
-    placing = false;
-    viewer.map.getCanvas().style.cursor = '';
-
-    let v = { name: `Sensor ${twin.devices.length + 1}`, type: 'physical', serial: '', claimCode: '' };
-    let error = '';
-    for (;;) {
-      const r = await sensorDialog(v, error);
-      setTab('sensors');
-      if (r.action !== 'ok') return;
-      v = r.data;
-      try {
-        await addSensor({ name: v.name, type: v.type, serial: v.serial, claimCode: v.claimCode, lng: e.lngLat.lng, lat: e.lngLat.lat });
-        return;
-      } catch (err) {
-        error = friendlyError(err); // wrong serial/claim code etc.: show it and let the person correct the typo
-      }
-    }
   }
 
   async function addSensor(device) {
@@ -952,16 +1009,24 @@ export async function render({ farmId }) {
   setTab('overview');
   await mountEngine(engine);
 
-  window.addEventListener('resize', onResize);
-  function onResize() {
+  // The stage changes size with the window, phone rotation and the mobile browser's address bar,
+  // not only on window resize, so watch the element itself.
+  const ro = new ResizeObserver(() => {
     if (viewer && viewer.resize) viewer.resize();
-  }
+  });
+  ro.observe(canvasWrap);
+
+  const onKey = (e) => {
+    if (e.key === 'Escape' && placing) setPlacing(false);
+  };
+  document.addEventListener('keydown', onKey);
 
   // cleanup (called by the router on navigation)
   return () => {
     alive = false;
     clearInterval(simPref);
-    window.removeEventListener('resize', onResize);
+    ro.disconnect();
+    document.removeEventListener('keydown', onKey);
     unsubs.forEach((u) => u());
     if (sim) {
       localStorage.setItem(`agritwin.sim.${farmId}`, sim.running ? 'on' : 'off');
