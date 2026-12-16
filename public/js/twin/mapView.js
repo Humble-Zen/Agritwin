@@ -8,6 +8,11 @@ import { METRICS, colorAt, normalise } from './analytics.js';
 
 const STYLE = 'mapbox://styles/mapbox/satellite-streets-v12';
 const HEIGHT_M = 22; // extrusion height of a "full" value (metres, before exaggeration)
+// The pin's "foot" is the centre of its ground ring, ~4px above the element's bottom edge.
+// Shifting the marker down by that much makes the ring sit exactly on the sensor's coordinate.
+const PIN_OFFSET = [0, 4];
+const PIN_HTML = '<div class="pin-head"><span class="pin-val"></span></div><div class="pin-stem"></div><div class="pin-ring"></div>';
+const isTouch = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 
 export class MapTwinView {
   constructor(container, twin, opts = {}) {
@@ -18,6 +23,9 @@ export class MapTwinView {
     this.ready = false;
     this.rotating = false;
     this.exaggeration = 1.4;
+    this.placing = false;
+    this.preview = null;
+    const touch = isTouch();
 
     mapboxgl.accessToken = opts.token;
     const [minLng, minLat, maxLng, maxLat] = turf.bbox(twin.boundary);
@@ -29,10 +37,11 @@ export class MapTwinView {
       zoom: 16,
       pitch: 62,
       bearing: -20,
-      antialias: true,
+      antialias: !touch, // MSAA is costly on phones; the satellite style looks fine without it
       maxPitch: 80,
     });
-    this.map.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'top-right');
+    // Phones pinch to zoom, so only the compass (tap to reset north / pitch) is shown there.
+    this.map.addControl(new mapboxgl.NavigationControl({ visualizePitch: true, showZoom: !touch }), 'top-right');
     this.map.addControl(new mapboxgl.ScaleControl({ unit: 'metric' }), 'bottom-left');
 
     this.map.on('style.load', () => this.setup());
@@ -132,6 +141,7 @@ export class MapTwinView {
 
     // Interactions
     map.on('click', 'zones-fill', (e) => {
+      if (this.placing) return; // a tap while placing a sensor is for the sensor, not the zone
       const f = e.features && e.features[0];
       if (f && this.opts.onZoneClick) this.opts.onZoneClick(f.properties.id);
     });
@@ -212,15 +222,17 @@ export class MapTwinView {
     t.sensors.forEach((s) => {
       seen.add(s.id);
       let m = this.markers.get(s.id);
+      if (m) m.marker.setLngLat([s.lng, s.lat]); // keep in step if the device was moved
       if (!m) {
         const el = document.createElement('div');
         el.className = 'sensor-pin';
-        el.innerHTML = '<div class="pin-head"><span class="pin-val"></span></div><div class="pin-stem"></div><div class="pin-ring"></div>';
+        el.innerHTML = PIN_HTML;
         el.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (this.placing) return;
           if (this.opts.onSensorClick) this.opts.onSensorClick(s.id);
         });
-        const marker = new mapboxgl.Marker({ element: el, anchor: 'bottom' }).setLngLat([s.lng, s.lat]).addTo(this.map);
+        const marker = new mapboxgl.Marker({ element: el, anchor: 'bottom', offset: PIN_OFFSET }).setLngLat([s.lng, s.lat]).addTo(this.map);
         m = { marker, el };
         this.markers.set(s.id, m);
       }
@@ -250,7 +262,8 @@ export class MapTwinView {
   applyLayerVisibility() {
     if (!this.ready) return;
     const vis = (on) => (on ? 'visible' : 'none');
-    this.map.setLayoutProperty('cells-3d', 'visibility', vis(this.layers.surface));
+    // the columns hide the ground while a sensor is being placed, so a tap lands where it looks like it does
+    this.map.setLayoutProperty('cells-3d', 'visibility', vis(this.layers.surface && !this.placing));
     this.map.setLayoutProperty('zones-fill', 'visibility', vis(this.layers.zones));
     this.map.setLayoutProperty('zones-line', 'visibility', vis(this.layers.zones));
     this.map.setLayoutProperty('zone-labels', 'visibility', vis(this.layers.labels));
@@ -265,7 +278,7 @@ export class MapTwinView {
     const [minLng, minLat, maxLng, maxLat] = turf.bbox(this.twin.boundary);
     this.map.fitBounds(
       [[minLng, minLat], [maxLng, maxLat]],
-      { padding: { top: 60, bottom: 60, left: 60, right: 60 }, pitch: 62, bearing: -20, duration: animate ? 1800 : 0, maxZoom: 19 }
+      { padding: { top: 60, bottom: 60, left: 60, right: 60 }, pitch: this.pitch(62), bearing: -20, duration: animate ? 1800 : 0, maxZoom: 19 }
     );
   }
 
@@ -273,12 +286,71 @@ export class MapTwinView {
     const z = this.twin.zones.find((x) => x.id === zoneId);
     if (!z) return;
     const [x0, y0, x1, y1] = z.bbox;
-    this.map.fitBounds([[x0, y0], [x1, y1]], { padding: 80, pitch: 65, duration: 1200, maxZoom: 19.5 });
+    this.map.fitBounds([[x0, y0], [x1, y1]], { padding: 80, pitch: this.pitch(65), duration: 1200, maxZoom: 19.5 });
   }
 
   focusSensor(id) {
     const s = this.twin.sensors.find((x) => x.id === id);
-    if (s) this.map.flyTo({ center: [s.lng, s.lat], zoom: 19, pitch: 65, duration: 1200 });
+    if (s) this.map.flyTo({ center: [s.lng, s.lat], zoom: 19, pitch: this.pitch(65), duration: 1200 });
+  }
+
+  /** Camera pitch to use: straight down while placing a sensor, otherwise the requested tilt. */
+  pitch(p) {
+    return this.placing ? 0 : p;
+  }
+
+  // ------------------------------------------------------------- sensor placement
+  /**
+   * Placement mode: top-down camera, extrusions hidden, zone/sensor clicks ignored.
+   * With terrain and a tilted camera the tapped ground point is hard to judge, and the
+   * 3D columns sit in front of the ground, so a tap "on" a column landed behind it.
+   */
+  setPlacing(on) {
+    on = !!on;
+    if (on === this.placing) return;
+    this.placing = on;
+    const map = this.map;
+    map.getContainer().classList.toggle('is-placing', on);
+    map.getCanvas().style.cursor = on ? 'crosshair' : '';
+    if (on) {
+      this._resumeRotate = this.rotating;
+      this.setRotate(false);
+      this._pitchBefore = map.getPitch();
+      map.easeTo({ pitch: 0, duration: 600 });
+    } else {
+      this.clearPreview();
+      if (this._pitchBefore != null) map.easeTo({ pitch: this._pitchBefore, duration: 600 });
+      this._pitchBefore = null;
+      if (this._resumeRotate) this.setRotate(true);
+      this._resumeRotate = false;
+    }
+    this.applyLayerVisibility();
+  }
+
+  /** Shows (or moves) a draggable pin where the new sensor will go. onMove(lngLat) fires after a drag. */
+  setPreview(lngLat, onMove) {
+    if (onMove) this._onPreviewMove = onMove;
+    if (this.preview) {
+      this.preview.setLngLat(lngLat);
+      return;
+    }
+    const el = document.createElement('div');
+    el.className = 'sensor-pin preview';
+    el.innerHTML = PIN_HTML;
+    el.querySelector('.pin-val').textContent = '+';
+    el.addEventListener('click', (e) => e.stopPropagation());
+    this.preview = new mapboxgl.Marker({ element: el, anchor: 'bottom', offset: PIN_OFFSET, draggable: true })
+      .setLngLat(lngLat)
+      .addTo(this.map);
+    this.preview.on('dragend', () => {
+      if (this._onPreviewMove && this.preview) this._onPreviewMove(this.preview.getLngLat());
+    });
+  }
+
+  clearPreview() {
+    if (this.preview) this.preview.remove();
+    this.preview = null;
+    this._onPreviewMove = null;
   }
 
   setRotate(on) {
@@ -300,6 +372,7 @@ export class MapTwinView {
   destroy() {
     this.rotating = false;
     cancelAnimationFrame(this._raf);
+    this.clearPreview();
     this.markers.forEach((m) => m.marker.remove());
     this.markers.clear();
     this.map.remove();
